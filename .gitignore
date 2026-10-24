@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+data/
+pretrained/
+experiments/
+experiments_test/
+logs/
+figs/
+wandb/
+*.pth
+*.ckpt
+*.npz
+.DS_Store
