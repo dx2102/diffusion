@@ -3,6 +3,7 @@ import sys
 import copy
 import time
 import argparse
+import sqlite3
 import numpy as np
 import ruamel.yaml as yaml
 import torch
@@ -56,6 +57,9 @@ def parse_args(argv=None):
     parser.add_argument("--eval_every", type=int, default=1, help="generate preview images every N epochs")
     parser.add_argument("--save_every", type=int, default=1, help="save a checkpoint every N epochs")
     parser.add_argument("--max_hours", type=float, default=0.0, help="stop (and save) after this many hours, 0 = no limit")
+    parser.add_argument("--resume", type=str, default=None, help="continue training from a checkpoint saved by this script")
+    parser.add_argument("--max_steps", type=int, default=0, help="stop (and save) after this many steps, 0 = no limit")
+    parser.add_argument("--min_snr_gamma", type=float, default=0.0, help="Min-SNR loss weighting (Hang et al. 2023), 0 disables")
     parser.add_argument("--compile", type=str2bool, default=False, help="torch.compile the training unet")
 
     # ddpm
@@ -80,6 +84,7 @@ def parse_args(argv=None):
 
     # vae
     parser.add_argument("--latent_ddpm", type=str2bool, default=False, help="use vqvae for latent ddpm")
+    parser.add_argument("--latent_cache", type=str, default=None, help="latents from tools/cache_latents.py")
 
     # cfg
     parser.add_argument("--use_cfg", type=str2bool, default=False, help="use cfg for conditional (latent) ddpm")
@@ -143,6 +148,27 @@ def parse_args(argv=None):
     return args
 
 
+class LatentLoader:
+    """Batches of cached VAE latents, kept on the GPU."""
+    sampler = None
+
+    def __init__(self, path, batch_size, device):
+        data = torch.load(path, weights_only=True)
+        self.mean, self.std, self.labels = [data[k].to(device) for k in ('mean', 'std', 'labels')]
+        self.batch_size = batch_size
+
+    def __len__(self):
+        return len(self.labels) // self.batch_size
+
+    def __iter__(self):
+        perm = torch.randperm(len(self.labels), device=self.labels.device)
+        for i in range(len(self)):
+            idx = perm[i * self.batch_size:(i + 1) * self.batch_size]
+            flip = torch.randint(0, 2, idx.shape, device=idx.device)
+            mean, std = self.mean[flip, idx].float(), self.std[flip, idx].float()
+            yield (mean + std * torch.randn_like(mean)) * 0.1845, self.labels[idx]
+
+
 def build_scheduler(args, scheduler_class=DDPMScheduler):
     return scheduler_class(
         num_train_timesteps=args.num_train_timesteps,
@@ -200,19 +226,25 @@ def main():
         transforms.ToTensor(),
         transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]),
     ])
-    if args.dataset == 'cifar10':
+    if args.latent_cache:
+        train_dataset = None
+    elif args.dataset == 'cifar10':
         train_dataset = datasets.CIFAR10(args.data_dir, train=True, transform=transform, download=False)
     else:
         train_dataset = datasets.ImageFolder(args.data_dir, transform=transform)
 
     sampler = None
-    if args.distributed:
-        sampler = torch.utils.data.distributed.DistributedSampler(train_dataset, shuffle=True)
-    shuffle = False if sampler else True
-    train_loader = torch.utils.data.DataLoader(
-        train_dataset, batch_size=args.batch_size, shuffle=shuffle, sampler=sampler,
-        num_workers=args.num_workers, pin_memory=True, drop_last=True,
-        persistent_workers=args.num_workers > 0)
+    if args.latent_cache:
+        train_loader = LatentLoader(args.latent_cache, args.batch_size, device)
+        train_dataset = train_loader.labels
+    else:
+        if args.distributed:
+            sampler = torch.utils.data.distributed.DistributedSampler(train_dataset, shuffle=True)
+        shuffle = False if sampler else True
+        train_loader = torch.utils.data.DataLoader(
+            train_dataset, batch_size=args.batch_size, shuffle=shuffle, sampler=sampler,
+            num_workers=args.num_workers, pin_memory=True, drop_last=True,
+            persistent_workers=args.num_workers > 0)
     if train_dataset is None or train_loader is None:
         raise NotImplementedError("Complete the dataset and dataloader TODOs in train.py before training.")
 
@@ -232,6 +264,8 @@ def main():
         os.makedirs(output_dir, exist_ok=True)
         os.makedirs(save_dir, exist_ok=True)
         os.makedirs(os.path.join(output_dir, 'samples'), exist_ok=True)
+        db = sqlite3.connect(os.path.join(output_dir, 'log.db'))
+        db.execute('create table if not exists log (time real, step int, loss real, lr real, it_per_s real)')
 
     # setup model
     logger.info("Creating model")
@@ -268,11 +302,15 @@ def main():
     # optimizer
     params = list(unet.parameters()) + (list(class_embedder.parameters()) if class_embedder else [])
     optimizer = torch.optim.AdamW(params, lr=args.learning_rate, weight_decay=args.weight_decay)
+    resume_ckpt, start_epoch, resume_step = None, 0, 0
+    if args.resume:
+        resume_ckpt = torch.load(args.resume, map_location='cpu', weights_only=True)
+        start_epoch, resume_step = resume_ckpt['epoch'] + 1, resume_ckpt['global_step']
     # linear warmup, then constant learning rate (as in DDPM)
     lr_scheduler = None
     if args.warmup_steps > 0:
         lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
-            optimizer, lambda step: min(1.0, (step + 1) / args.warmup_steps))
+            optimizer, lambda step: min(1.0, (step + 1 + resume_step) / args.warmup_steps))
 
     # max train steps
     num_update_steps_per_epoch = len(train_loader)
@@ -299,6 +337,16 @@ def main():
         ema_unet = copy.deepcopy(unet_wo_ddp).eval().requires_grad_(False)
         ema_params = list(ema_unet.parameters())
         model_params = list(unet_wo_ddp.parameters())
+
+    if resume_ckpt is not None:
+        unet_wo_ddp.load_state_dict(resume_ckpt['unet_state_dict'])
+        if ema_unet is not None:
+            ema_unet.load_state_dict(resume_ckpt['ema_state_dict'])
+        if class_embedder_wo_ddp is not None:
+            class_embedder_wo_ddp.load_state_dict(resume_ckpt['class_embedder_state_dict'])
+        optimizer.load_state_dict(resume_ckpt['optimizer_state_dict'])
+        logger.info(f"Resumed from {args.resume}: epoch {start_epoch}, step {resume_step}")
+        del resume_ckpt
 
     unet_train = torch.compile(unet) if args.compile else unet
 
@@ -345,10 +393,10 @@ def main():
     progress_bar = tqdm(range(args.max_train_steps), disable=True)
 
     t_start = time.time()
-    global_step = 0
+    global_step = resume_step
     out_of_time = False
     # training
-    for epoch in range(args.num_epochs):
+    for epoch in range(start_epoch, args.num_epochs):
 
         # set epoch for distributed sampler, this is for distribution training
         if hasattr(train_loader.sampler, 'set_epoch'):
@@ -377,7 +425,7 @@ def main():
 
 
             # NOTE: this is for latent DDPM
-            if vae is not None:
+            if vae is not None and not args.latent_cache:
                 # use vae to encode images as latents
                 images = vae.encode(images)
                 # NOTE: do not change  this line, this is to ensure the latent has unit std
@@ -404,7 +452,15 @@ def main():
                 if args.prediction_type == 'epsilon':
                     target = noise
 
-                loss = F.mse_loss(model_pred.float(), target.float())
+                if args.min_snr_gamma > 0:
+                    # Min-SNR-gamma: weight each sample by min(SNR, gamma) / SNR (epsilon prediction)
+                    alpha_prod = scheduler.alphas_cumprod[timesteps].float()
+                    snr = alpha_prod / (1 - alpha_prod)
+                    weight = snr.clamp(max=args.min_snr_gamma) / snr
+                    per_sample = F.mse_loss(model_pred.float(), target.float(), reduction='none').mean(dim=(1, 2, 3))
+                    loss = (weight * per_sample).mean()
+                else:
+                    loss = F.mse_loss(model_pred.float(), target.float())
 
             # backward and step
             loss.backward()
@@ -434,8 +490,14 @@ def main():
                             f"lr {optimizer.param_groups[0]['lr']:.2e}, {rate:.2f} it/s, "
                             f"elapsed {(time.time() - t_start) / 3600:.2f} h")
                 wandb_logger.log({'loss': loss_m.avg})
+                db.execute('insert into log values (?, ?, ?, ?, ?)',
+                           (time.time(), global_step, loss.item(), optimizer.param_groups[0]['lr'], rate))
+                db.commit()
 
             if args.max_hours and time.time() - t_start > args.max_hours * 3600:
+                out_of_time = True
+                break
+            if args.max_steps and global_step >= args.max_steps:
                 out_of_time = True
                 break
 
@@ -479,7 +541,7 @@ def main():
                             save_dir=save_dir, ema=ema_unet, global_step=global_step)
 
         if out_of_time:
-            logger.info(f"Reached max_hours={args.max_hours}, stopping after {global_step} steps.")
+            logger.info(f"Reached the time or step limit, stopping after {global_step} steps.")
             break
 
 
